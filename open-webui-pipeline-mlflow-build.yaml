@@ -1,0 +1,30 @@
+---
+apiVersion: image.openshift.io/v1
+kind: ImageStream
+metadata:
+  name: pipelines-mlflow
+  namespace: nebula0248-open-webui
+  labels:
+    app: pipelines
+---
+apiVersion: build.openshift.io/v1
+kind: BuildConfig
+metadata:
+  name: pipelines-mlflow
+  namespace: nebula0248-open-webui
+  labels:
+    app: pipelines
+spec:
+  source:
+    type: Dockerfile
+    dockerfile: |
+      FROM ghcr.io/open-webui/pipelines:main
+      RUN pip install --no-cache-dir mlflow[kubernetes]>=3.11
+  strategy:
+    type: Docker
+  output:
+    to:
+      kind: ImageStreamTag
+      name: pipelines-mlflow:latest
+  triggers:
+    - type: ConfigChange

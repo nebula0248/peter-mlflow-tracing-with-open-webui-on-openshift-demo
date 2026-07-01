@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: open-webui-custom-ca
+  namespace: nebula0248-open-webui
+  labels:
+    app: open-webui
+data:
+  my-onprem-ca.crt: |
+    <REPLACE-WITH-YOUR-CUSTOM-CA-CERT-FOR-ROUTING-INGRESS>

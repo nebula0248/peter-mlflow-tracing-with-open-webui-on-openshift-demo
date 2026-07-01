@@ -1,0 +1,146 @@
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openwebui-pipelines-mlflow
+  namespace: nebula0248-open-webui
+subjects:
+  - kind: ServiceAccount
+    name: default
+    namespace: nebula0248-open-webui
+roleRef:
+  kind: ClusterRole
+  name: mlflow-operator-mlflow-integration   # or mlflow-integration
+  apiGroup: rbac.authorization.k8s.io
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pipelines-data
+  namespace: nebula0248-open-webui
+  labels:
+    app: pipelines
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 1Gi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pipelines
+  namespace: nebula0248-open-webui
+  labels:
+    app: pipelines
+  annotations:
+    image.openshift.io/triggers: |
+      [{
+        "from": {"kind":"ImageStreamTag","name":"pipelines-mlflow:latest"},
+        "fieldPath": "spec.template.spec.containers[?(@.name==\"pipelines\")].image"
+      }]
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: pipelines
+  template:
+    metadata:
+      labels:
+        app: pipelines
+    spec:
+      serviceAccountName: default
+      initContainers:
+        # Build a combined CA bundle: system/certifi certs + your on-prem CA.
+        # This keeps public TLS working while adding trust for your internal CA.
+        - name: build-ca-bundle
+          image: image-registry.openshift-image-registry.svc:5000/nebula0248-open-webui/pipelines-mlflow:latest   # reuse the same image (has python/certifi)
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              # Locate certifi's bundle (falls back to the OS bundle if missing)
+              BASE=$(python -c "import certifi; print(certifi.where())" 2>/dev/null || echo /etc/ssl/certs/ca-certificates.crt)
+              echo "Using base bundle: $BASE"
+              cat "$BASE" > /ca/ca-bundle.crt
+              echo "" >> /ca/ca-bundle.crt
+              cat /custom-ca/my-onprem-ca.crt >> /ca/ca-bundle.crt
+              echo "Combined CA bundle written to /ca/ca-bundle.crt"
+          volumeMounts:
+            - name: custom-ca
+              mountPath: /custom-ca
+              readOnly: true
+            - name: ca-bundle
+              mountPath: /ca
+      containers:
+        - name: pipelines
+          image: image-registry.openshift-image-registry.svc:5000/nebula0248-open-webui/pipelines-mlflow:latest
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 9099
+          env:
+            - name: MLFLOW_TRACKING_URI
+              value: "https://rh-ai.apps.openshift.dc2.peterho.internal/mlflow/"
+            - name: MLFLOW_TRACKING_AUTH
+              value: "kubernetes-namespaced"
+            - name: DEBUG_MODE
+              value: "true"
+            - name: PIPELINES_DIR
+              value: /app/pipelines
+            - name: HOME
+              value: /app/pipelines
+            # Point every common TLS library at the combined bundle
+            - name: REQUESTS_CA_BUNDLE
+              value: /ca/ca-bundle.crt
+            - name: SSL_CERT_FILE
+              value: /ca/ca-bundle.crt
+            - name: CURL_CA_BUNDLE
+              value: /ca/ca-bundle.crt
+          volumeMounts:
+            - name: data
+              mountPath: /app/pipelines
+            - name: ca-bundle
+              mountPath: /ca
+              readOnly: true
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "1Gi"
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: pipelines-data
+        # Your existing ConfigMap holding the on-prem CA
+        - name: custom-ca
+          configMap:
+            name: open-webui-custom-ca
+            items:
+              - key: my-onprem-ca.crt
+                path: my-onprem-ca.crt
+        # emptyDir shared between the initContainer (writer) and main container (reader)
+        - name: ca-bundle
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: pipelines
+  namespace: nebula0248-open-webui
+  labels:
+    app: pipelines
+spec:
+  selector:
+    app: pipelines
+  ports:
+    - name: http
+      port: 9099
+      targetPort: 9099
+  type: ClusterIP

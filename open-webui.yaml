@@ -1,0 +1,171 @@
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: open-webui-data
+  namespace: nebula0248-open-webui
+  labels:
+    app: open-webui
+spec:
+  accessModes:
+    - ReadWriteOnce
+  resources:
+    requests:
+      storage: 5Gi
+  storageClassName: nfs-csi
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: open-webui
+  namespace: nebula0248-open-webui
+  labels:
+    app: open-webui
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app: open-webui
+  template:
+    metadata:
+      labels:
+        app: open-webui
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # Combine the OS trust bundle with your custom CA into a writable emptyDir.
+        # This preserves trust for public endpoints (ghcr, OpenAI, web search, etc.)
+        # while ALSO trusting your on-prem self-signed endpoint.
+        - name: build-ca-bundle
+          image: ghcr.io/open-webui/open-webui:main
+          command:
+            - /bin/sh
+            - -c
+            - |
+              set -e
+              cat /etc/ssl/certs/ca-certificates.crt > /ca/ca-bundle.crt
+              echo "" >> /ca/ca-bundle.crt
+              cat /custom-ca/my-onprem-ca.crt >> /ca/ca-bundle.crt
+              echo "Combined CA bundle created:"
+              grep -c "BEGIN CERTIFICATE" /ca/ca-bundle.crt
+          volumeMounts:
+            - name: ca-bundle
+              mountPath: /ca
+            - name: custom-ca
+              mountPath: /custom-ca
+              readOnly: true
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      containers:
+        - name: open-webui
+          image: ghcr.io/open-webui/open-webui:main
+          imagePullPolicy: Always
+          ports:
+            - name: http
+              containerPort: 8080
+              protocol: TCP
+          env:
+            # --- TLS trust: point ALL the libraries at the combined bundle ---
+            # requests (OAuth, Tika, reranker, etc.)
+            - name: REQUESTS_CA_BUNDLE
+              value: "/ca/ca-bundle.crt"
+            # python ssl / httpx (OpenAI SDK) on recent versions
+            - name: SSL_CERT_FILE
+              value: "/ca/ca-bundle.crt"
+            # aiohttp pool used for Ollama / OpenAI-compatible outbound calls
+            - name: AIOHTTP_CLIENT_SSL_CERT_FILE
+              value: "/ca/ca-bundle.crt"
+            # belt-and-suspenders for any curl-based libs
+            - name: CURL_CA_BUNDLE
+              value: "/ca/ca-bundle.crt"
+            # --- App config ---
+            - name: WEBUI_SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: open-webui-secret
+                  key: WEBUI_SECRET_KEY
+            - name: ANONYMIZED_TELEMETRY
+              value: "false"
+          volumeMounts:
+            - name: data
+              mountPath: /app/backend/data
+            - name: ca-bundle
+              mountPath: /ca
+              readOnly: true
+          resources:
+            requests:
+              cpu: "250m"
+              memory: "512Mi"
+            limits:
+              cpu: "1"
+              memory: "2Gi"
+          readinessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 15
+            periodSeconds: 10
+          livenessProbe:
+            httpGet:
+              path: /health
+              port: 8080
+            initialDelaySeconds: 30
+            periodSeconds: 20
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop:
+                - ALL
+      volumes:
+        - name: data
+          persistentVolumeClaim:
+            claimName: open-webui-data
+        - name: custom-ca
+          configMap:
+            name: open-webui-custom-ca
+        - name: ca-bundle
+          emptyDir: {}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: open-webui
+  namespace: nebula0248-open-webui
+  labels:
+    app: open-webui
+spec:
+  selector:
+    app: open-webui
+  ports:
+    - name: http
+      port: 80
+      targetPort: 8080
+      protocol: TCP
+  type: ClusterIP
+---
+apiVersion: route.openshift.io/v1
+kind: Route
+metadata:
+  name: open-webui
+  namespace: nebula0248-open-webui
+  labels:
+    app: open-webui
+spec:
+  to:
+    kind: Service
+    name: open-webui
+    weight: 100
+  port:
+    targetPort: http
+  tls:
+    termination: edge
+    insecureEdgeTerminationPolicy: Redirect
+  wildcardPolicy: None
